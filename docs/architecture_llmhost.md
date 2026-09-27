@@ -103,11 +103,38 @@ The Inference Proxy uses Node.js's built-in `http.request` with `socketPath: '/t
 
 Runs the LLM model and serves the inference API. Configuration:
 
-- `--unix-socket /tmp/llama.sock` — listens on an internal Unix socket only; no network port is opened for this channel.
+- `--host /tmp/llama.sock` — listens on an internal Unix socket only; no network port is opened for this channel. (`llama-server` treats a filesystem path passed to `--host` as a Unix socket address.)
 - `--parallel 1` — single inference slot; enforces one active request at a time.
 - **Tool calling** — llama.cpp's OpenAI-compatible API supports tool calling natively; Phase 2 requires no llama.cpp configuration change.
 - **CPU-only in Docker** — no CUDA, Metal, or ROCm in the Linux container image.
-- **Metal GPU on macOS** — **(Phase 4)** an Apple Silicon native deployment mode builds `llama-server` with `GGML_METAL=ON` and runs it under a restrictive `sandbox-exec` profile. The Node.js host code is unchanged; only the launch path differs.
+- **Metal GPU on macOS** — **(Phase 4)** an Apple Silicon native deployment mode builds `llama-server` with `GGML_METAL=ON` and runs it under a restrictive `sandbox-exec` profile. The Node.js host code is unchanged; only the launch path differs. GPU offload is left to llama.cpp's own default (`n_gpu_layers = -1`, auto); no explicit `-ngl` is passed.
+
+#### Readiness
+
+The host does not begin accepting sessions until `llama-server` answers `GET /health` with 200 over the internal Unix socket.
+
+The socket file is **not** a readiness signal: it appears as soon as the listener binds, which is before the weights finish loading. `/health` returns 503 during loading and 200 once the model is usable, so polling it is what distinguishes "process started" from "model ready". The poll aborts early if the child process dies, so a model that fails to load is reported immediately rather than after the full readiness timeout.
+
+#### Inference engine provenance
+
+The `llama-server` binary is **not built from the same source on every deployment target.** Each target pins its own repository and tag:
+
+| Target | Repository | Tag | Rationale |
+|--------|------------|-----|-----------|
+| Docker (Linux, CPU-only) | `ggml-org/llama.cpp` (upstream) | `b9371` | Stock upstream is sufficient for conventional GGUF quantizations. |
+| macOS native (Apple Silicon, Metal) | `PrismML-Eng/llama.cpp` (fork) | `prism-b10743-adfffbe` | Required for ternary `PTQ1_0` / `PQ2_0` models. |
+
+**Why the macOS target needs a fork.** Ternary models such as Bonsai 2 27B store weights as `{−1, 0, +1}` trits with group-wise FP16 scales, packed as ggml types that do not exist upstream (upstream's `GGML_TYPE_COUNT` is 42; the packed types use IDs far above that range). More fundamentally, the weights are held in a **Hadamard-rotated basis** — a blockwise orthogonal rotation is folded into the stored weights offline, and the runtime must apply the matching transform to activations. Upstream llama.cpp has no such activation runtime, so this is not a matter of registering an extra type ID; it requires the fork's kernels.
+
+Models of this class declare their rotation in `prism.hadamard.*` GGUF metadata, so a conforming runtime either applies the matching transform or refuses to load the file.
+
+Consequences to be aware of:
+
+- A ternary model placed in the models directory of a **Docker** host will be rejected by model validation (see §2.5) rather than silently mis-executed.
+- The two targets therefore do not have identical model support. This is deliberate: a 27B ternary model on a CPU-only container is not a practical serving configuration.
+- The fork tracks a newer upstream base (`b10743`) than the Docker pin (`b9371`). The pins are independent and may drift; neither should be bumped without rebuilding and re-verifying that target.
+
+> **Trust note.** The fork is third-party code running inside the `sandbox-exec` profile with Metal and model-directory access. It is built from a pinned source tag rather than installed as a prebuilt binary, so the build remains reproducible and auditable. As with the Docker image, the host operator remains a trusted participant — see §5.5.
 
 ### 2.5 Configuration
 
@@ -117,7 +144,32 @@ Configuration comes from two sources: values baked into the image at build time,
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `SHAREGRID_MODELS_DIR` | Directory the host scans at startup. The first `.gguf` file (alphabetically) becomes the active model; its filename without the `.gguf` extension is the advertised model name. | `/data/models` |
+| `SHAREGRID_MODELS_DIR` | Directory the host scans at startup. Each `.gguf` file is validated (see below); the first **valid** file (alphabetically) becomes the active model, and its filename without the `.gguf` extension is the advertised model name. | `/data/models` |
+
+##### Model validation
+
+A `.gguf` extension alone is not sufficient to select a model. At scan time the host reads each candidate's GGUF header and rejects the file, with a specific logged reason, when:
+
+- the file does not begin with the `GGUF` magic, or declares an unsupported GGUF container version;
+- the header is malformed or truncated;
+- any tensor's ggml type is a quantization the configured build cannot decode (see the provenance table in §2.4 — the supported set differs between the Docker and macOS-native targets);
+- the weights declare a Hadamard rotation (`prism.hadamard.*`) but the configured build lacks the matching activation runtime;
+- the file is a projector/companion pack (e.g. a vision-tower `mmproj` file) rather than a language model.
+
+Two deliberate non-goals:
+
+- **`general.architecture` is recorded but not gated.** llama.cpp gains architectures continuously, and it exposes no way to enumerate the set a given binary supports. An allowlist would therefore reject valid new models more often than it caught genuine problems. The architecture is logged so it appears in any failure report, but it is not a rejection criterion.
+- **`general.file_type` is not used as a support decision.** That key holds a `llama_ftype` enum, which is a *different* namespace from `ggml_type` despite overlapping at low values. The per-tensor types in the descriptor table are the authoritative signal.
+
+The Hadamard check deserves emphasis because it is the one case that fails *unsafely*: a build without the activation transform loads such a file without complaint and then emits plausible-looking garbage. Every other unsupported case aborts loudly. Validation therefore treats a missing transform as a hard refusal rather than a warning.
+
+> **Maintenance note.** The table of decodable ggml type ids in `src/model-validation.ts` is derived from `enum ggml_type` in the pinned llama.cpp source. It is a denylist-by-omission: a type llama.cpp adds later will be rejected until the table is updated. **Bumping either pin in the provenance table above therefore requires re-checking that enum.** This is the accepted cost of catching unsupported models before they reach the loader.
+
+Validation exists because the failure it prevents is otherwise near-silent: `llama-server` aborts during weight loading, and the host observes only a process exit. Rejecting a model at scan time turns that into a single actionable line naming the file and the reason.
+
+The last point also removes a selection hazard. Multimodal models ship the vision tower as a separate `mmproj` `.gguf` alongside the language model; without validation, alphabetical ordering could select the projector as the active model.
+
+If no valid model remains after validation, the host exits with a non-zero code and reports how many candidates were rejected and why. This is distinguished in the logs from the genuinely empty-directory and unreadable-directory cases.
 
 #### Runtime configuration (docker run environment variables)
 
@@ -130,6 +182,9 @@ Configuration comes from two sources: values baked into the image at build time,
 | `SHAREGRID_MAX_SESSIONS` | No | **(Phase 3)** Maximum number of concurrent user sessions. Passed as `--parallel <N>` to llama.cpp. Range 1–32. Default `1` (identical to Phase 1–2 behaviour). | `4` |
 | `SHAREGRID_LLAMA_BINARY` | No | **(Phase 4)** Path to the `llama-server` binary. Default: `/app/llama-server`. Set by `docker-run.sh` and `macos-run.sh`. | `/app/llama-server` |
 | `SHAREGRID_SANDBOX_PROFILE` | No | **(Phase 4)** Optional path to a `sandbox-exec` SBPL profile. When set, the inference process is launched inside `sandbox-exec`. Used by the macOS native launch script. | `macos-native/sandbox.sb` |
+| `SHAREGRID_LLAMA_VARIANT` | No | Which `llama-server` build this host runs: `upstream` or `prism`. Determines which quantizations pass model validation (§2.5). Defaults to `upstream`, so the Docker image needs no extra configuration. `macos-run.sh` sets it from the build pin stamp (`macos-native/bin/.llama-pin`) written by `setup.sh`, so the value cannot drift from the binary that was actually built. | `prism` |
+| `SHAREGRID_MAX_RESTARTS` | No | **(macOS native)** Consecutive failed starts before `macos-run.sh` stops retrying. Default: `5`. A run lasting longer than `SHAREGRID_HEALTHY_RUN_SECONDS` resets the counter. | `5` |
+| `SHAREGRID_HEALTHY_RUN_SECONDS` | No | **(macOS native)** How long a run must last to be considered healthy for restart-counting purposes. Default: `60`. | `60` |
 
 If any required runtime variable is absent, the container exits immediately with a clear error.
 
@@ -250,7 +305,7 @@ Hardening is split across two layers. The image enforces as much as possible so 
 
 The Dockerfile uses a **three-stage build**:
 
-**Stage 1 — llama.cpp builder** — `debian:12-slim`; builds a CPU-only `llama-server` binary at a pinned git tag.
+**Stage 1 — llama.cpp builder** — `debian:12-slim`; builds a CPU-only `llama-server` binary from upstream `ggml-org/llama.cpp` at the pinned `LLAMA_TAG`. (The macOS-native target pins a different repository — see §2.4.)
 
 **Stage 2 — Node.js builder** — `node:22-slim`; runs `npm ci` and `npm run build` (esbuild) to produce `dist/bundle.cjs`.
 
@@ -281,7 +336,7 @@ The Dockerfile uses a **three-stage build**:
 
 On Apple Silicon, operators may run the host natively instead of inside Docker. The `macos-native/` directory contains:
 
-- `setup.sh` — builds a Metal-enabled, statically-linked `llama-server` from the pinned `LLAMA_TAG`. `cmake` is a prerequisite; if it is not on `PATH`, `setup.sh` provisions one into a Python venv at `~/Library/Caches/sharegrid/cmake-venv` (override with `SHAREGRID_CMAKE_VENV`). This venv is kept **outside** the workspace so editor tooling does not auto-activate it and corrupt the stdin of TUI tools such as opencode.
+- `setup.sh` — builds a Metal-enabled, statically-linked `llama-server` from the macOS-native pinned repository and tag (`LLAMA_REPO_MACOS` / `LLAMA_TAG_MACOS`; see the provenance table in §2.4). This is a **different source than the Docker image**, which pins upstream via `LLAMA_TAG`. `cmake` is a prerequisite; if it is not on `PATH`, `setup.sh` provisions one into a Python venv at `~/Library/Caches/sharegrid/cmake-venv` (override with `SHAREGRID_CMAKE_VENV`). This venv is kept **outside** the workspace so editor tooling does not auto-activate it and corrupt the stdin of TUI tools such as opencode.
 - `sandbox.sb` — a restrictive SBPL profile parameterised with the binary path and models directory.
 - `macos-run.sh` — launch script that sets the required environment, builds the host bundle if needed, and runs `node dist/bundle.cjs`.
 
@@ -298,7 +353,7 @@ It explicitly denies:
 - outbound and inbound network connections,
 - reading sensitive host paths such as `/etc`.
 
-`macos-run.sh` restarts the Node.js process on non-zero exit, mirroring Docker's `--restart=on-failure` behaviour.
+`macos-run.sh` restarts the Node.js process on non-zero exit, mirroring Docker's `--restart=on-failure` behaviour. The retry is **bounded**: it backs off exponentially (capped at 30 s) and gives up after `SHAREGRID_MAX_RESTARTS` consecutive failures, resetting the counter once a run survives `SHAREGRID_HEALTHY_RUN_SECONDS`. An unbounded loop would bury a permanent failure — an undecodable model, a missing binary, an unreachable router — under an endless stream of identical errors.
 
 > **Note:** `sandbox-exec` is deprecated by Apple and is intended as defense-in-depth, not as a sole security boundary. The operator is still a trusted participant in the ShareGrid network.
 
