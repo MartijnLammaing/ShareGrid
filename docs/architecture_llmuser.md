@@ -81,7 +81,7 @@ Manages persistent TLS sessions to LLMHosts. Responsibilities:
   3. If no idle session exists (all alive sessions are currently inferring, i.e. concurrent conversations), open a new one: send `session_open`, wait for `session_ack`. A `session_reject: busy` from the host (all slots full) propagates as `HostBusyError`.
   4. Add the new session to the list and return it.
 - On socket error or unexpected close: mark the session as dead; it is pruned on the next `acquire` call.
-- Sessions stay open between inference turns for the lifetime of the process — this is the persistent session model that makes multi-turn conversations efficient and enables llama.cpp KV cache prefix reuse.
+- Sessions stay open between inference turns for the lifetime of the process — this is the persistent session model that makes multi-turn conversations efficient (no reconnect/handshake per turn). The host wipes the llama.cpp KV cache between turns, so each turn re-processes the full prompt.
 
 **`SessionClient.isInferenceActive()`** — new Phase 3 method. Returns `true` while a `sendInferenceRequest` promise is pending; `false` otherwise. Used by the pool to distinguish idle sessions from in-use sessions.
 
@@ -95,6 +95,7 @@ Handles one TLS connection to a single LLMHost. Responsibilities:
   - Send `inference_request` messages carrying the full OpenAI request body as a JSON string.
   - Receive `inference_response_chunk` messages carrying raw SSE lines from the host; emit them to the caller.
   - Detect `data: [DONE]` as the end-of-inference signal.
+ - **Inference timeout** — if `data: [DONE]` (or a socket close) does not arrive within `SHAREGRID_INFERENCE_TIMEOUT` seconds (default 1800, `0` disables), the request rejects with `InferenceTimeoutError` and the socket is destroyed so the host releases its slot; the next request opens a fresh session. This is defense-in-depth: the host always terminates the stream with `[DONE]`, but a wedged inference must never pin a session forever.
 - Expose an `abort()` method that destroys the TLS socket — the host Session Manager detects the close, aborts the in-flight inference, and flushes the llama.cpp slot.
 - Send `session_close` on graceful teardown.
 
@@ -154,6 +155,7 @@ The interactive terminal interface for standalone use without OpenCode. Responsi
 | `SHAREGRID_ROUTER_URL` | Yes | — | **User access URL** for this network. Contains both the `fp` fingerprint and the user-specific `key`. | 
 | `SHAREGRID_LISTEN_PORT` | No | `3000` | Port for the HTTP server (server mode only). |
 | `SHAREGRID_MODE` | No | `server` | Operating mode: `server` (HTTP provider adapter) or `cli` (interactive terminal). |
+| `SHAREGRID_INFERENCE_TIMEOUT` | No | `1800` | Max seconds to wait for an inference turn. On timeout the session is destroyed (host releases its slot) and the request fails. `0` disables. |
 
 If `SHAREGRID_ROUTER_URL` is absent, the process exits immediately with a clear error.
 

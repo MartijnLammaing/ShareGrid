@@ -80,7 +80,8 @@ The Session Manager exposes a raw **TLS server** using the ephemeral TLS keypair
   - The LLMUser adapter sends an `inference_request` message carrying the serialised OpenAI `/v1/chat/completions` request body (messages, tools, tool_choice, etc.) as a JSON string.
   - The Session Manager forwards the body to the Inference Proxy, which posts it verbatim to llama.cpp.
   - The Inference Proxy streams raw SSE lines back; each line is wrapped in an `inference_response_chunk` message and forwarded to the LLMUser adapter.
-  - When the `data: [DONE]` SSE line is detected, the Inference Proxy signals completion. The KV cache is left intact so llama.cpp can reuse the cached prefix on the next turn. The Session Manager loops back to wait for the next `inference_request`.
+  - When the `data: [DONE]` SSE line is detected, the Inference Proxy signals completion. The KV cache is wiped (`flushSlot`) before the Session Manager loops back to wait for the next `inference_request`, so each turn starts from a clean slot.
+  - If llama.cpp answers with a non-2xx status (chat template error, context overflow, invalid parameters), the Inference Proxy forwards the error body as a single SSE `data:` line followed by `data: [DONE]`. The stream always terminates with `[DONE]` — this is what lets the LLMUser adapter release the session for reuse; without it the adapter waits forever and the host slot stays occupied ("all hosts are busy").
 - Either party may send `session_close` to end the session gracefully. The session slot is released and the KV cache is flushed if an inference was in progress.
 - If the idle timer expires (no `inference_request` received for 30 minutes), the Session Manager sends `session_timeout` and closes the connection.
 
@@ -90,8 +91,8 @@ The session slot is tied to the **TLS connection**: acquired on `session_ack`, r
 
 A thin forwarding layer between the Session Manager and llama.cpp. Phase 2 design:
 
-- **`forwardInference(body: string, onChunk: (sseLine: string) => void, signal: AbortSignal, slotId: number): Promise<void>`** — **(Phase 3)** injects `"id_slot": slotId` into the request body before posting to llama.cpp's `/v1/chat/completions` endpoint over the internal Unix socket. This directs llama.cpp to use the specific KV cache slot assigned to the session, enabling parallel inference across sessions without KV cache collisions. Emits each raw SSE line via `onChunk` (e.g. `"data: {...}"`, `"data: [DONE]"`). Resolves when `[DONE]` is emitted or when `signal` is aborted. No other content parsing; no text extraction; no tool-call awareness — this is a transparent pipe.
-- **`flushSlot(slotId: number): Promise<boolean>`** — **(Phase 3)** calls llama.cpp's `DELETE /slots/<slotId>` to wipe the KV cache for the given slot. (Phase 1–2 used the hardcoded path `/slots/0`.) Called on session teardown (not between turns within the same session). Returns `false` on failure; the Session Manager exits the container on `false`.
+- **`forwardInference(body: string, onChunk: (sseLine: string) => void, signal: AbortSignal, slotId: number): Promise<void>`** — **(Phase 3)** injects `"id_slot": slotId` into the request body before posting to llama.cpp's `/v1/chat/completions` endpoint over the internal Unix socket. This directs llama.cpp to use the specific KV cache slot assigned to the session, enabling parallel inference across sessions without KV cache collisions. Emits each raw SSE line via `onChunk` (e.g. `"data: {...}"`, `"data: [DONE]"`). Resolves when `[DONE]` is emitted or when `signal` is aborted. No other content parsing; no text extraction; no tool-call awareness — this is a transparent pipe. **On a non-2xx response** (chat template error, context overflow, invalid parameters) the error body is forwarded as one SSE `data:` line followed by `data: [DONE]`, and the promise still resolves — the stream always ends with `[DONE]` so the user adapter never waits indefinitely.
+- **`flushSlot(slotId: number): Promise<boolean>`** — **(Phase 3)** calls llama.cpp's `POST /slots/<slotId>?action=erase` to wipe the KV cache for the given slot. (Phase 1–2 used the hardcoded path `/slots/0`.) Called after every inference turn and on session teardown. Returns `false` on failure; the Session Manager exits the container on `false`.
 - On `signal` abort: destroys the HTTP request to llama.cpp; calls `flushSlot(slotId)`.
 
 The Inference Proxy uses Node.js's built-in `http.request` with `socketPath: '/tmp/llama.sock'`. This is the fixed internal path; it is not configurable at runtime.
@@ -103,11 +104,39 @@ The Inference Proxy uses Node.js's built-in `http.request` with `socketPath: '/t
 
 Runs the LLM model and serves the inference API. Configuration:
 
-- `--unix-socket /tmp/llama.sock` — listens on an internal Unix socket only; no network port is opened for this channel.
+- `--host /tmp/llama.sock` — listens on an internal Unix socket only; no network port is opened for this channel. (`llama-server` treats a filesystem path passed to `--host` as a Unix socket address.)
 - `--parallel 1` — single inference slot; enforces one active request at a time.
+- `--slot-save-path /tmp/sharegrid-slots` — llama.cpp gates all slot actions (save/restore/erase) on this flag being non-empty. ShareGrid only uses erase; the directory is created at launch and lives on the container's `/tmp` tmpfs (allowed by the macOS sandbox profile).
 - **Tool calling** — llama.cpp's OpenAI-compatible API supports tool calling natively; Phase 2 requires no llama.cpp configuration change.
 - **CPU-only in Docker** — no CUDA, Metal, or ROCm in the Linux container image.
-- **Metal GPU on macOS** — **(Phase 4)** an Apple Silicon native deployment mode builds `llama-server` with `GGML_METAL=ON` and runs it under a restrictive `sandbox-exec` profile. The Node.js host code is unchanged; only the launch path differs.
+- **Metal GPU on macOS** — **(Phase 4)** an Apple Silicon native deployment mode builds `llama-server` with `GGML_METAL=ON` and runs it under a restrictive `sandbox-exec` profile. The Node.js host code is unchanged; only the launch path differs. GPU offload is left to llama.cpp's own default (`n_gpu_layers = -1`, auto); no explicit `-ngl` is passed.
+
+#### Readiness
+
+The host does not begin accepting sessions until `llama-server` answers `GET /health` with 200 over the internal Unix socket.
+
+The socket file is **not** a readiness signal: it appears as soon as the listener binds, which is before the weights finish loading. `/health` returns 503 during loading and 200 once the model is usable, so polling it is what distinguishes "process started" from "model ready". The poll aborts early if the child process dies, so a model that fails to load is reported immediately rather than after the full readiness timeout.
+
+#### Inference engine provenance
+
+The `llama-server` binary is **not built from the same source on every deployment target.** Each target pins its own repository and tag:
+
+| Target | Repository | Tag | Rationale |
+|--------|------------|-----|-----------|
+| Docker (Linux, CPU-only) | `ggml-org/llama.cpp` (upstream) | `b12977` | Stock upstream. b12977 (stable v1.1.1) adds the `qwen4exp` architecture and the `qwen4` pre-tokenizer (PR #33626, first nightly b12969), which Qwen4-35B-A3B GGUFs require. |
+| macOS native (Apple Silicon, Metal) | `PrismML-Eng/llama.cpp` (fork) | `prism-b10743-adfffbe` | Required for ternary `PTQ1_0` / `PQ2_0` models. |
+
+**Why the macOS target needs a fork.** Ternary models such as Bonsai 2 27B store weights as `{−1, 0, +1}` trits with group-wise FP16 scales, packed as ggml types that do not exist upstream (the fork assigns them IDs 142/143; upstream's `GGML_TYPE_COUNT` is 44 at the b12977 pin, and the fork sizes its tables to 144 with 43..141 unused). More fundamentally, the weights are held in a **Hadamard-rotated basis** — a blockwise orthogonal rotation is folded into the stored weights offline, and the runtime must apply the matching transform to activations. Upstream llama.cpp has no such activation runtime, so this is not a matter of registering an extra type ID; it requires the fork's kernels.
+
+Models of this class declare their rotation in `prism.hadamard.*` GGUF metadata, so a conforming runtime either applies the matching transform or refuses to load the file.
+
+Consequences to be aware of:
+
+- A ternary model placed in the models directory of a **Docker** host will be rejected by model validation (see §2.5) rather than silently mis-executed.
+- The two targets therefore do not have identical model support. This is deliberate: a 27B ternary model on a CPU-only container is not a practical serving configuration.
+- The fork tracks upstream base `b10743`, which is **older** than the Docker pin (`b12977`). The fork therefore lacks everything upstream added after b10743 — currently `F8_E4M3` (type 43) and the `qwen4` pre-tokenizer (PR #33626, first in b12969). A Qwen4 GGUF on a macOS-native host needs an upstream ≥ b12969 binary supplied via `SHAREGRID_LLAMA_BINARY` (with `SHAREGRID_LLAMA_VARIANT=upstream`), until the fork cuts a tag that contains PR #33626. The pins are independent and may drift; neither should be bumped without rebuilding and re-verifying that target.
+
+> **Trust note.** The fork is third-party code running inside the `sandbox-exec` profile with Metal and model-directory access. It is built from a pinned source tag rather than installed as a prebuilt binary, so the build remains reproducible and auditable. As with the Docker image, the host operator remains a trusted participant — see §5.5.
 
 ### 2.5 Configuration
 
@@ -117,7 +146,32 @@ Configuration comes from two sources: values baked into the image at build time,
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `SHAREGRID_MODELS_DIR` | Directory the host scans at startup. The first `.gguf` file (alphabetically) becomes the active model; its filename without the `.gguf` extension is the advertised model name. | `/data/models` |
+| `SHAREGRID_MODELS_DIR` | Directory the host scans at startup. Each `.gguf` file is validated (see below); the first **valid** file (alphabetically) becomes the active model, and its filename without the `.gguf` extension is the advertised model name. | `/data/models` |
+
+##### Model validation
+
+A `.gguf` extension alone is not sufficient to select a model. At scan time the host reads each candidate's GGUF header and rejects the file, with a specific logged reason, when:
+
+- the file does not begin with the `GGUF` magic, or declares an unsupported GGUF container version;
+- the header is malformed or truncated;
+- any tensor's ggml type is a quantization the configured build cannot decode (see the provenance table in §2.4 — the supported set differs between the Docker and macOS-native targets);
+- the weights declare a Hadamard rotation (`prism.hadamard.*`) but the configured build lacks the matching activation runtime;
+- the file is a projector/companion pack (e.g. a vision-tower `mmproj` file) rather than a language model.
+
+Two deliberate non-goals:
+
+- **`general.architecture` is recorded but not gated.** llama.cpp gains architectures continuously, and it exposes no way to enumerate the set a given binary supports. An allowlist would therefore reject valid new models more often than it caught genuine problems. The architecture is logged so it appears in any failure report, but it is not a rejection criterion.
+- **`general.file_type` is not used as a support decision.** That key holds a `llama_ftype` enum, which is a *different* namespace from `ggml_type` despite overlapping at low values. The per-tensor types in the descriptor table are the authoritative signal.
+
+The Hadamard check deserves emphasis because it is the one case that fails *unsafely*: a build without the activation transform loads such a file without complaint and then emits plausible-looking garbage. Every other unsupported case aborts loudly. Validation therefore treats a missing transform as a hard refusal rather than a warning.
+
+> **Maintenance note.** The table of decodable ggml type ids in `src/model-validation.ts` is derived from `enum ggml_type` in the pinned llama.cpp sources: `UPSTREAM_TYPES` from upstream at the Docker pin (b12977: ids 0–3, 6–30, 34, 35, 39–43), and for the `prism` variant the fork's own enum at `prism-b10743-adfffbe` (base b10743, so no F8_E4M3/43, plus the private 142/143). It is a denylist-by-omission: a type llama.cpp adds later will be rejected until the table is updated. **Bumping either pin in the provenance table above therefore requires re-checking that enum.** This is the accepted cost of catching unsupported models before they reach the loader.
+
+Validation exists because the failure it prevents is otherwise near-silent: `llama-server` aborts during weight loading, and the host observes only a process exit. Rejecting a model at scan time turns that into a single actionable line naming the file and the reason.
+
+The last point also removes a selection hazard. Multimodal models ship the vision tower as a separate `mmproj` `.gguf` alongside the language model; without validation, alphabetical ordering could select the projector as the active model.
+
+If no valid model remains after validation, the host exits with a non-zero code and reports how many candidates were rejected and why. This is distinguished in the logs from the genuinely empty-directory and unreadable-directory cases.
 
 #### Runtime configuration (docker run environment variables)
 
@@ -130,6 +184,9 @@ Configuration comes from two sources: values baked into the image at build time,
 | `SHAREGRID_MAX_SESSIONS` | No | **(Phase 3)** Maximum number of concurrent user sessions. Passed as `--parallel <N>` to llama.cpp. Range 1–32. Default `1` (identical to Phase 1–2 behaviour). | `4` |
 | `SHAREGRID_LLAMA_BINARY` | No | **(Phase 4)** Path to the `llama-server` binary. Default: `/app/llama-server`. Set by `docker-run.sh` and `macos-run.sh`. | `/app/llama-server` |
 | `SHAREGRID_SANDBOX_PROFILE` | No | **(Phase 4)** Optional path to a `sandbox-exec` SBPL profile. When set, the inference process is launched inside `sandbox-exec`. Used by the macOS native launch script. | `macos-native/sandbox.sb` |
+| `SHAREGRID_LLAMA_VARIANT` | No | Which `llama-server` build this host runs: `upstream` or `prism`. Determines which quantizations pass model validation (§2.5). Defaults to `upstream`, so the Docker image needs no extra configuration. In macOS-native mode `macos-run.sh` sets it from the build pin stamp (`macos-native/bin/.llama-pin`) written by `setup.sh` — but only when running the binary `setup.sh` built; an external `SHAREGRID_LLAMA_BINARY` override is not described by the stamp and defaults to `upstream` unless this variable is set explicitly. | `prism` |
+| `SHAREGRID_MAX_RESTARTS` | No | **(macOS native)** Consecutive failed starts before `macos-run.sh` stops retrying. Default: `5`. A run lasting longer than `SHAREGRID_HEALTHY_RUN_SECONDS` resets the counter. | `5` |
+| `SHAREGRID_HEALTHY_RUN_SECONDS` | No | **(macOS native)** How long a run must last to be considered healthy for restart-counting purposes. Default: `60`. | `60` |
 
 If any required runtime variable is absent, the container exits immediately with a clear error.
 
@@ -194,7 +251,7 @@ sequenceDiagram
             end
             LLM-->>IP: data: [DONE]
             IP-->>SM: Promise resolved
-            Note over SM: KV cache intact for this slot — prefix reused on next turn<br/>Loop back — wait for next inference_request
+            Note over SM: KV cache wiped via flushSlot — clean slot for the next turn<br/>Loop back — wait for next inference_request
         end
 
         alt User closes session
@@ -204,7 +261,7 @@ sequenceDiagram
             SM-->>U: session_timeout
         else Socket closed by user (e.g. OpenCode exits)
             SM->>IP: abort in-flight inference
-            IP->>LLM: request.destroy() + DELETE /slots/<slotId>
+            IP->>LLM: request.destroy() + POST /slots/<slotId>?action=erase
         end
 
         SM->>SM: releaseSlot(slotId)
@@ -250,7 +307,7 @@ Hardening is split across two layers. The image enforces as much as possible so 
 
 The Dockerfile uses a **three-stage build**:
 
-**Stage 1 — llama.cpp builder** — `debian:12-slim`; builds a CPU-only `llama-server` binary at a pinned git tag.
+**Stage 1 — llama.cpp builder** — `debian:12-slim`; builds a CPU-only `llama-server` binary from upstream `ggml-org/llama.cpp` at the pinned `LLAMA_TAG`. (The macOS-native target pins a different repository — see §2.4.)
 
 **Stage 2 — Node.js builder** — `node:22-slim`; runs `npm ci` and `npm run build` (esbuild) to produce `dist/bundle.cjs`.
 
@@ -281,7 +338,7 @@ The Dockerfile uses a **three-stage build**:
 
 On Apple Silicon, operators may run the host natively instead of inside Docker. The `macos-native/` directory contains:
 
-- `setup.sh` — builds a Metal-enabled, statically-linked `llama-server` from the pinned `LLAMA_TAG`. `cmake` is a prerequisite; if it is not on `PATH`, `setup.sh` provisions one into a Python venv at `~/Library/Caches/sharegrid/cmake-venv` (override with `SHAREGRID_CMAKE_VENV`). This venv is kept **outside** the workspace so editor tooling does not auto-activate it and corrupt the stdin of TUI tools such as opencode.
+- `setup.sh` — builds a Metal-enabled, statically-linked `llama-server` from the macOS-native pinned repository and tag (`LLAMA_REPO_MACOS` / `LLAMA_TAG_MACOS`; see the provenance table in §2.4). This is a **different source than the Docker image**, which pins upstream via `LLAMA_TAG`. `cmake` is a prerequisite; if it is not on `PATH`, `setup.sh` provisions one into a Python venv at `~/Library/Caches/sharegrid/cmake-venv` (override with `SHAREGRID_CMAKE_VENV`). This venv is kept **outside** the workspace so editor tooling does not auto-activate it and corrupt the stdin of TUI tools such as opencode.
 - `sandbox.sb` — a restrictive SBPL profile parameterised with the binary path and models directory.
 - `macos-run.sh` — launch script that sets the required environment, builds the host bundle if needed, and runs `node dist/bundle.cjs`.
 
@@ -298,15 +355,15 @@ It explicitly denies:
 - outbound and inbound network connections,
 - reading sensitive host paths such as `/etc`.
 
-`macos-run.sh` restarts the Node.js process on non-zero exit, mirroring Docker's `--restart=on-failure` behaviour.
+`macos-run.sh` restarts the Node.js process on non-zero exit, mirroring Docker's `--restart=on-failure` behaviour. The retry is **bounded**: it backs off exponentially (capped at 30 s) and gives up after `SHAREGRID_MAX_RESTARTS` consecutive failures, resetting the counter once a run survives `SHAREGRID_HEALTHY_RUN_SECONDS`. An unbounded loop would bury a permanent failure — an undecodable model, a missing binary, an unreachable router — under an endless stream of identical errors.
 
 > **Note:** `sandbox-exec` is deprecated by Apple and is intended as defense-in-depth, not as a sole security boundary. The operator is still a trusted participant in the ShareGrid network.
 
 ### 5.4 Session Isolation
 
-The KV cache is flushed at **session teardown** — not between turns. This allows llama.cpp to reuse the cached prefix across turns within the same session: OpenAI-compatible clients (including OpenCode) always resend the full conversation history on every request, so llama.cpp's prefix matching only needs to process the new tokens rather than re-prefilling the entire context from scratch. This eliminates the dominant source of latency on large prompts.
+The KV cache is flushed **after every inference turn and on session teardown** (see [`architecture_overview.md`](./architecture_overview.md) §6). Each turn starts from a clean slot, so no state from one turn can bleed into the next.
 
-Cross-session isolation is maintained by the slot lock: the slot is released only after `DELETE /slots/0` succeeds. A new user session can never acquire a slot whose KV cache still holds the previous user's context.
+Cross-session isolation is maintained by the slot lock: the slot is released only after `POST /slots/<id>?action=erase` succeeds. A new user session can never acquire a slot whose KV cache still holds the previous user's context.
 
 If the slot-erase call fails, the Session Manager exits the container with a non-zero code. Docker's `--restart=on-failure` policy restarts it and triggers clean re-registration.
 
@@ -328,6 +385,7 @@ They do not protect against a **malicious LLMHost operator** (root access to the
 | Router connection lost (during active session) | Active session is allowed to complete. New sessions are rejected until re-registration succeeds. |
 | Container exits unexpectedly | Docker `--restart=on-failure` restarts it. Container re-registers as a new host. |
 | Slot-erase fails after inference turn | Session Manager exits the container with a non-zero code. Docker restarts it. |
+| llama.cpp returns a non-2xx inference error (chat template error, context overflow, invalid parameters) | Inference Proxy forwards the error body as one SSE `data:` line followed by `data: [DONE]`; the turn completes, the slot is flushed, and the session stays open for reuse. The user sees the error in the stream instead of a hung request. |
 | Session slot occupied when new connection arrives | Immediate `session_reject`. No queue in Phase 1–2. **(Phase 3)** Rejected when `activeSlots.size === maxSessions`. |
 | LLMUser idle for 30 minutes | Idle timer expires. Teardown: llama.cpp slot flushed, session lock released. User receives `session_timeout`. |
 | LLMUser socket closes mid-inference | `AbortSignal` fires; Inference Proxy destroys the HTTP request; `flushSlot()` called; session lock released. |
@@ -340,6 +398,6 @@ They do not protect against a **malicious LLMHost operator** (root access to the
 |-------|--------|---------------------------|
 | **1** | MVP | Router Client, Session Manager (single prompt/response per turn), Inference Proxy (text extraction). |
 | **2** | OpenCode provider integration | Inference Proxy redesigned as raw OpenAI pass-through. Session Manager updated to handle multi-turn inference loop on a persistent session. Phase 1 prompt/response/cancel protocol types removed from `sharegrid-shared`. |
-| **3** | Multiple simultaneous sessions | Session Manager's binary slot becomes a capacity counter (`Set<number>` of slot IDs 0..maxSessions-1). `--parallel N` passed to llama.cpp from `SHAREGRID_MAX_SESSIONS`. InferenceProxy injects `id_slot` and uses per-slot `DELETE /slots/<id>`. RouterClient includes `activeSessions` in heartbeats and sends `host_status_update` on slot acquire/release. |
+| **3** | Multiple simultaneous sessions | Session Manager's binary slot becomes a capacity counter (`Set<number>` of slot IDs 0..maxSessions-1). `--parallel N` passed to llama.cpp from `SHAREGRID_MAX_SESSIONS`. InferenceProxy injects `id_slot` and uses per-slot `POST /slots/<id>?action=erase`. RouterClient includes `activeSessions` in heartbeats and sends `host_status_update` on slot acquire/release. |
 | **4** | macOS native deployment with Metal | The `llama-server` binary path and an optional `sandbox-exec` profile become runtime configuration. A new `macos-native/` directory builds a Metal-enabled `llama-server` and launches it under a restrictive SBPL sandbox on Apple Silicon. The Docker path remains unchanged and CPU-only. |
 | **Future** | Cross-group resource accounting | Metering layer inside container; router-to-router peering. |
