@@ -18,6 +18,11 @@
 # Usage: ./start-dev.sh [--no-build] [--server] [--macos-host]
 #   SHAREGRID_NETWORK_MODE=internet ./start-dev.sh   # advertise IPv6
 #
+# When run in a terminal without flags, the script asks interactively:
+# build images? host in Docker or macOS native? user as interactive CLI or
+# HTTP server? Flags always win over the prompts; in non-interactive shells
+# (no TTY) the defaults apply: build, Docker host, interactive CLI.
+#
 # Default (no --server):
 #   Starts sharegrid-router and sharegrid-host as background containers, then
 #   becomes the sharegrid-user interactive CLI session. Router and host keep
@@ -44,14 +49,55 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD=1
 SERVER_MODE=0
 MACOS_HOST=0
+BUILD_GIVEN=0
+SERVER_GIVEN=0
+MACOS_GIVEN=0
 for arg in "$@"; do
   case "$arg" in
-    --no-build) BUILD=0 ;;
-    --server)   SERVER_MODE=1 ;;
-    --macos-host) MACOS_HOST=1 ;;
+    --no-build) BUILD=0; BUILD_GIVEN=1 ;;
+    --server)   SERVER_MODE=1; SERVER_GIVEN=1 ;;
+    --macos-host) MACOS_HOST=1; MACOS_GIVEN=1 ;;
     *) echo "[start-dev] WARNING: unknown flag: $arg" ;;
   esac
 done
+
+log() { echo "[start-dev] $*"; }
+
+# ask_yn "<question>" <default y|n> — prints the prompt, reads one line, and
+# returns 0 for yes. An empty answer takes the default. Only ever called when
+# stdin/stdout are a TTY, and only for options not set via flags.
+ask_yn() {
+  local question="$1" default="$2" ans
+  if [[ "$default" == "y" ]]; then
+    read -r -p "$question [Y/n] " ans
+  else
+    read -r -p "$question [y/N] " ans
+  fi
+  ans="${ans:-$default}"
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+if [[ -t 0 && -t 1 ]]; then
+  if [[ "$BUILD_GIVEN" -eq 0 ]]; then
+    if ask_yn "Build Docker images before starting?" y; then BUILD=1; else BUILD=0; fi
+  fi
+  if [[ "$MACOS_GIVEN" -eq 0 && "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    if ask_yn "Run sharegrid-host natively on macOS (Metal) instead of in Docker?" n; then
+      MACOS_HOST=1
+      if [[ -z "${SHAREGRID_LLAMA_BINARY:-}" ]]; then
+        log "Note: the native host defaults to the PrismML fork build (macos-native/bin/llama-server)."
+        log "Models that need a newer upstream llama.cpp (e.g. Qwen4, needs >= b12969) require"
+        log "SHAREGRID_LLAMA_BINARY pointing at an upstream build (e.g. b12977); the variant"
+        log "then defaults to 'upstream' automatically."
+      fi
+    fi
+  fi
+  if [[ "$SERVER_GIVEN" -eq 0 ]]; then
+    if ask_yn "Expose the user as an HTTP API on port 3000 (server mode) instead of the interactive CLI?" n; then
+      SERVER_MODE=1
+    fi
+  fi
+fi
 
 BUILD_FLAG=""
 if [[ "$BUILD" -eq 0 ]]; then
@@ -62,8 +108,6 @@ SERVER_FLAG=""
 if [[ "$SERVER_MODE" -eq 1 ]]; then
   SERVER_FLAG="--server"
 fi
-
-log() { echo "[start-dev] $*"; }
 
 # Stop the native macOS host and all of its children. The wrapper script, the
 # `while … node …` restart loop, the Node host process, and the llama-server

@@ -22,6 +22,8 @@ Start a full local network (router + host + interactive CLI) in one command:
 
 This builds all three modules, starts the router and host as background containers, then drops you into an interactive chat session. Exit the CLI with `Ctrl+D` — the router and host keep running.
 
+When run in a terminal without flags, `./start-dev.sh` asks interactively whether to build the images, run the host in Docker or natively on macOS, and start the user as an interactive CLI or an HTTP server. Flags override the prompts; in non-interactive shells (no TTY) the defaults apply.
+
 Other modes:
 
 ```sh
