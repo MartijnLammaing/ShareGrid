@@ -123,10 +123,10 @@ The `llama-server` binary is **not built from the same source on every deploymen
 
 | Target | Repository | Tag | Rationale |
 |--------|------------|-----|-----------|
-| Docker (Linux, CPU-only) | `ggml-org/llama.cpp` (upstream) | `b9371` | Stock upstream is sufficient for conventional GGUF quantizations. |
+| Docker (Linux, CPU-only) | `ggml-org/llama.cpp` (upstream) | `b12977` | Stock upstream. b12977 (stable v1.1.1) adds the `qwen4exp` architecture and the `qwen4` pre-tokenizer (PR #33626, first nightly b12969), which Qwen4-35B-A3B GGUFs require. |
 | macOS native (Apple Silicon, Metal) | `PrismML-Eng/llama.cpp` (fork) | `prism-b10743-adfffbe` | Required for ternary `PTQ1_0` / `PQ2_0` models. |
 
-**Why the macOS target needs a fork.** Ternary models such as Bonsai 2 27B store weights as `{−1, 0, +1}` trits with group-wise FP16 scales, packed as ggml types that do not exist upstream (upstream's `GGML_TYPE_COUNT` is 42; the packed types use IDs far above that range). More fundamentally, the weights are held in a **Hadamard-rotated basis** — a blockwise orthogonal rotation is folded into the stored weights offline, and the runtime must apply the matching transform to activations. Upstream llama.cpp has no such activation runtime, so this is not a matter of registering an extra type ID; it requires the fork's kernels.
+**Why the macOS target needs a fork.** Ternary models such as Bonsai 2 27B store weights as `{−1, 0, +1}` trits with group-wise FP16 scales, packed as ggml types that do not exist upstream (the fork assigns them IDs 142/143; upstream's `GGML_TYPE_COUNT` is 44 at the b12977 pin, and the fork sizes its tables to 144 with 43..141 unused). More fundamentally, the weights are held in a **Hadamard-rotated basis** — a blockwise orthogonal rotation is folded into the stored weights offline, and the runtime must apply the matching transform to activations. Upstream llama.cpp has no such activation runtime, so this is not a matter of registering an extra type ID; it requires the fork's kernels.
 
 Models of this class declare their rotation in `prism.hadamard.*` GGUF metadata, so a conforming runtime either applies the matching transform or refuses to load the file.
 
@@ -134,7 +134,7 @@ Consequences to be aware of:
 
 - A ternary model placed in the models directory of a **Docker** host will be rejected by model validation (see §2.5) rather than silently mis-executed.
 - The two targets therefore do not have identical model support. This is deliberate: a 27B ternary model on a CPU-only container is not a practical serving configuration.
-- The fork tracks a newer upstream base (`b10743`) than the Docker pin (`b9371`). The pins are independent and may drift; neither should be bumped without rebuilding and re-verifying that target.
+- The fork tracks upstream base `b10743`, which is **older** than the Docker pin (`b12977`). The fork therefore lacks everything upstream added after b10743 — currently `F8_E4M3` (type 43) and the `qwen4` pre-tokenizer (PR #33626, first in b12969). A Qwen4 GGUF on a macOS-native host needs an upstream ≥ b12969 binary supplied via `SHAREGRID_LLAMA_BINARY` (with `SHAREGRID_LLAMA_VARIANT=upstream`), until the fork cuts a tag that contains PR #33626. The pins are independent and may drift; neither should be bumped without rebuilding and re-verifying that target.
 
 > **Trust note.** The fork is third-party code running inside the `sandbox-exec` profile with Metal and model-directory access. It is built from a pinned source tag rather than installed as a prebuilt binary, so the build remains reproducible and auditable. As with the Docker image, the host operator remains a trusted participant — see §5.5.
 
@@ -165,7 +165,7 @@ Two deliberate non-goals:
 
 The Hadamard check deserves emphasis because it is the one case that fails *unsafely*: a build without the activation transform loads such a file without complaint and then emits plausible-looking garbage. Every other unsupported case aborts loudly. Validation therefore treats a missing transform as a hard refusal rather than a warning.
 
-> **Maintenance note.** The table of decodable ggml type ids in `src/model-validation.ts` is derived from `enum ggml_type` in the pinned llama.cpp source. It is a denylist-by-omission: a type llama.cpp adds later will be rejected until the table is updated. **Bumping either pin in the provenance table above therefore requires re-checking that enum.** This is the accepted cost of catching unsupported models before they reach the loader.
+> **Maintenance note.** The table of decodable ggml type ids in `src/model-validation.ts` is derived from `enum ggml_type` in the pinned llama.cpp sources: `UPSTREAM_TYPES` from upstream at the Docker pin (b12977: ids 0–3, 6–30, 34, 35, 39–43), and for the `prism` variant the fork's own enum at `prism-b10743-adfffbe` (base b10743, so no F8_E4M3/43, plus the private 142/143). It is a denylist-by-omission: a type llama.cpp adds later will be rejected until the table is updated. **Bumping either pin in the provenance table above therefore requires re-checking that enum.** This is the accepted cost of catching unsupported models before they reach the loader.
 
 Validation exists because the failure it prevents is otherwise near-silent: `llama-server` aborts during weight loading, and the host observes only a process exit. Rejecting a model at scan time turns that into a single actionable line naming the file and the reason.
 
@@ -184,7 +184,7 @@ If no valid model remains after validation, the host exits with a non-zero code 
 | `SHAREGRID_MAX_SESSIONS` | No | **(Phase 3)** Maximum number of concurrent user sessions. Passed as `--parallel <N>` to llama.cpp. Range 1–32. Default `1` (identical to Phase 1–2 behaviour). | `4` |
 | `SHAREGRID_LLAMA_BINARY` | No | **(Phase 4)** Path to the `llama-server` binary. Default: `/app/llama-server`. Set by `docker-run.sh` and `macos-run.sh`. | `/app/llama-server` |
 | `SHAREGRID_SANDBOX_PROFILE` | No | **(Phase 4)** Optional path to a `sandbox-exec` SBPL profile. When set, the inference process is launched inside `sandbox-exec`. Used by the macOS native launch script. | `macos-native/sandbox.sb` |
-| `SHAREGRID_LLAMA_VARIANT` | No | Which `llama-server` build this host runs: `upstream` or `prism`. Determines which quantizations pass model validation (§2.5). Defaults to `upstream`, so the Docker image needs no extra configuration. `macos-run.sh` sets it from the build pin stamp (`macos-native/bin/.llama-pin`) written by `setup.sh`, so the value cannot drift from the binary that was actually built. | `prism` |
+| `SHAREGRID_LLAMA_VARIANT` | No | Which `llama-server` build this host runs: `upstream` or `prism`. Determines which quantizations pass model validation (§2.5). Defaults to `upstream`, so the Docker image needs no extra configuration. In macOS-native mode `macos-run.sh` sets it from the build pin stamp (`macos-native/bin/.llama-pin`) written by `setup.sh` — but only when running the binary `setup.sh` built; an external `SHAREGRID_LLAMA_BINARY` override is not described by the stamp and defaults to `upstream` unless this variable is set explicitly. | `prism` |
 | `SHAREGRID_MAX_RESTARTS` | No | **(macOS native)** Consecutive failed starts before `macos-run.sh` stops retrying. Default: `5`. A run lasting longer than `SHAREGRID_HEALTHY_RUN_SECONDS` resets the counter. | `5` |
 | `SHAREGRID_HEALTHY_RUN_SECONDS` | No | **(macOS native)** How long a run must last to be considered healthy for restart-counting purposes. Default: `60`. | `60` |
 

@@ -1,0 +1,8 @@
+- Check out possibility to deploy llmrouter to a devcontainer and hosting it in github's devcontainers
+- Check out possibility of llmhost to start up at computer start, and automatically connecting to a preset router
+- Check out possibility of llmuser to start up at computer start, and automatically connecting to a preset router
+- Check out possibility of llmrouter to have a list of possible models that are allowed to connect with it.
+- Check out possibility of llmhost downloading a model from huggingface instead of having to put it in a folder. (maybe through the llmrouter as a proxy to ensure its the right version)
+- Make setting up local setup possible without connecting to a wifi network
+- Revisit `sharegrid-host/LLAMA_TAG_MACOS` once PrismML-Eng/llama.cpp cuts a tag whose base contains upstream PR #33626 (>= b12969), so Qwen4 (`qwen4exp`/`qwen4`) GGUFs load on the macOS-native fork build; until then use an upstream >= b12977 binary via `SHAREGRID_LLAMA_BINARY` + `SHAREGRID_LLAMA_VARIANT=upstream`
+- Add a config for extra llama-server args (e.g. `SHAREGRID_LLAMA_EXTRA_ARGS`) so memory-constrained hosts can pass engram offload flags like `-ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on` (needed for Qwen4's ~11.5 GB n-gram table on CPU-only hosts)
