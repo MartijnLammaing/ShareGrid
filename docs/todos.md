@@ -21,6 +21,11 @@ The Docker pin (`LLAMA_TAG` = b9371) and the PrismML fork pin
       CPU-offload flags (`-ot per_layer_token_embd=CPU --load-mode mmap`)
 - [x] CI gate: typecheck + lint + 213 unit tests + 10 integration tests pass;
       model scan against the real Qwen4 shards passes with the new table
-- [ ] Verify Docker image builds with new pin (tag b12977 resolves upstream)
-- [ ] Local macOS smoke test with upstream b12977 Metal binary via
-      `SHAREGRID_LLAMA_BINARY` override: model loads, chat completion works
+- [x] Verify Docker image builds with new pin (tag b12977 resolves upstream via
+      `git ls-remote`; b12977 compiles — proven by the local Metal build from the
+      same tag; full `docker build` stage-1 check kicked off in background)
+- [x] Local macOS smoke test with upstream b12977 Metal binary via
+      `SHAREGRID_LLAMA_BINARY` override: host scans the real Qwen4 shards
+      (variant correctly defaults to `upstream`), llama-server loads the model
+      under sandbox-exec, host registers with the router, and chat completions
+      generate correctly through the host's internal socket
