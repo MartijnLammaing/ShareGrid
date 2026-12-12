@@ -70,7 +70,9 @@ log() { echo "[start-dev] $*"; }
 # child must all be terminated — killing only the wrapper PID leaves the restart
 # loop running, which would immediately respawn the host.
 stop_native_host() {
-  pkill -f "sharegrid-host/macos-native/macos-run.sh" 2>/dev/null || true
+  # Match both absolute and relative invocations (e.g. "./macos-native/macos-run.sh"
+  # from inside sharegrid-host/) so a manually started native host cannot survive.
+  pkill -f "macos-native/macos-run.sh" 2>/dev/null || true
   pkill -f "sharegrid-host/dist/bundle.cjs" 2>/dev/null || true
   pkill -f "llama-server" 2>/dev/null || true
   sleep 1
